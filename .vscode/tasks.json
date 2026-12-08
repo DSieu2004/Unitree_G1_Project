@@ -1,0 +1,22 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Build",
+      "type": "shell",
+      "command": "bash -c 'source /opt/ros/humble/setup.bash && colcon build --symlink-install'",
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": []
+    },
+    {
+      "label": "Chạy mô phỏng G1",
+      "type": "shell",
+      "command": "bash -c 'source install/setup.bash && ros2 launch g1_mujoco sim.launch.py'",
+      "options": { "cwd": "${workspaceFolder}" },
+      "dependsOn": "Build",
+      "group": { "kind": "build", "isDefault": true },
+      "presentation": { "reveal": "always", "focus": true },
+      "problemMatcher": []
+    }
+  ]
+}

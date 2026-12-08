@@ -1,0 +1,38 @@
+<!-- Đi tới đích; chỉ tìm đường lại khi đích đổi hoặc đường cũ bị chắn. Kẹt thì: xóa costmap, lùi, chờ. -->
+<root main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <RecoveryNode number_of_retries="6" name="NavigateRecovery">
+      <PipelineSequence name="NavigateWithReplanning">
+        <RateController hz="1.0">
+          <RecoveryNode number_of_retries="1" name="ComputePathToPose">
+            <Fallback>
+              <ReactiveSequence>
+                <Inverter>
+                  <GlobalUpdatedGoal/>
+                </Inverter>
+                <IsPathValid path="{path}"/>
+              </ReactiveSequence>
+              <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+            </Fallback>
+            <ClearEntireCostmap name="ClearGlobal" service_name="global_costmap/clear_entirely_global_costmap"/>
+          </RecoveryNode>
+        </RateController>
+        <RecoveryNode number_of_retries="1" name="FollowPath">
+          <FollowPath path="{path}" controller_id="FollowPath"/>
+          <ClearEntireCostmap name="ClearLocal" service_name="local_costmap/clear_entirely_local_costmap"/>
+        </RecoveryNode>
+      </PipelineSequence>
+      <ReactiveFallback name="Recovery">
+        <GoalUpdated/>
+        <Sequence>
+          <RoundRobin name="RecoveryActions">
+            <BackUp backup_dist="0.4" backup_speed="0.3" time_allowance="8"/>
+            <Wait wait_duration="2"/>
+          </RoundRobin>
+          <!-- Đường cũ không dùng được nữa -->
+          <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+        </Sequence>
+      </ReactiveFallback>
+    </RecoveryNode>
+  </BehaviorTree>
+</root>

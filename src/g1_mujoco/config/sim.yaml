@@ -1,0 +1,11 @@
+g1_sim:
+  ros__parameters:
+    headless: false         # true: không mở cửa sổ MuJoCo
+    world: rooms            # rooms: căn nhà nhiều phòng để chạy SLAM; empty: chỉ có sàn
+    cmd_vel_timeout: 1.0    # [s] không nhận /cmd_vel lâu hơn mức này thì dừng bước
+    publish_rate: 50.0      # [Hz] tối đa 50
+    odom_drift: 1.0         # sai số tích lũy của odom (1.0: khoảng 2 % quãng đường, lệch 0.6 độ mỗi mét); 0.0: chính xác
+    camera_rate: 25.0       # [Hz] tối đa 50; 0.0: tắt camera
+    camera_width: 640
+    camera_height: 360
+    lidar_rate: 10.0        # [Hz] tối đa 50; 0.0: tắt LiDAR. Luôn 200 000 điểm/giây

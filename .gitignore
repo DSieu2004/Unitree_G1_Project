@@ -1,0 +1,12 @@
+build/
+install/
+log/
+__pycache__/
+*.pyc
+.pytest_cache/
+MUJOCO_LOG.TXT
+# Đường dẫn riêng của từng máy
+.vscode/settings.json
+# File tạm khi biên dịch LaTeX
+report/*.log
+report/*.synctex.gz

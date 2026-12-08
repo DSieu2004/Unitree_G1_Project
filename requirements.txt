@@ -1,0 +1,4 @@
+# Không có trong rosdep: pip install --user -r requirements.txt
+mujoco==3.16.0
+onnxruntime==1.23.2
+numpy<2

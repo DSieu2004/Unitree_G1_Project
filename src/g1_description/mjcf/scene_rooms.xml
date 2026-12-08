@@ -1,0 +1,113 @@
+<!-- Căn nhà 16 x 13 m để chạy SLAM: hành lang giữa, 5 phòng, cửa rộng 1.6 m, tường cao 2 m, không trần.
+     Robot ở gốc tọa độ (giữa hành lang), mặt hướng +x, bên trái là +y. Mọi thứ đều cố định.
+
+       y=6.5  +===========+=============+=========+
+              |  A ngủ        B khách   |  C bếp  |     A-B, B-C, D-E thông nhau nên
+              |           |                       |     đi được thành vòng (loop closure)
+       y=1.6  +===  ======+=======  ====+==  =====+
+              |             robot >               |
+       y=-1.6 +======  ===========+====  =========+
+              |  D kho            |  E làm việc   |
+              |                                   |
+       y=-6.5 +===================+===============+
+            x=-8        -2.5      1     3.5       8                                        -->
+<mujoco model="g1_29dof rooms">
+  <include file="g1_29dof.xml"/>
+
+  <statistic center="0 0 0.5" extent="2.0"/>
+
+  <visual>
+    <headlight diffuse="0.4 0.4 0.4" ambient="0.35 0.35 0.35" specular="0 0 0"/>
+    <rgba haze="0.15 0.25 0.35 1"/>
+    <global azimuth="-130" elevation="-20"/>
+  </visual>
+
+  <default>
+    <default class="wall">
+      <geom type="box" rgba="0.88 0.85 0.78 1"/>
+    </default>
+    <!-- Nền từng phòng chỉ để nhìn, không va chạm -->
+    <default class="room_floor">
+      <geom type="box" contype="0" conaffinity="0" group="2" mass="0"/>
+    </default>
+  </default>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.3 0.5 0.7" rgb2="0 0 0" width="512" height="3072"/>
+    <!-- Đốm ngẫu nhiên giúp SLAM bằng hình ảnh có điểm để bám -->
+    <texture type="2d" name="tiles" builtin="checker" mark="random" random="0.004" rgb1="0.75 0.75 0.75"
+      rgb2="0.6 0.6 0.6" markrgb="0.2 0.2 0.2" width="512" height="512"/>
+    <material name="hall" texture="tiles" texuniform="true" texrepeat="1 1"/>
+    <material name="room_a" texture="tiles" texuniform="true" texrepeat="1 1" rgba="0.65 0.75 1 1"/>
+    <material name="room_b" texture="tiles" texuniform="true" texrepeat="1 1" rgba="1 0.78 0.55 1"/>
+    <material name="room_c" texture="tiles" texuniform="true" texrepeat="1 1" rgba="0.7 1 0.75 1"/>
+    <material name="room_d" texture="tiles" texuniform="true" texrepeat="1 1" rgba="0.75 0.7 0.65 1"/>
+    <material name="room_e" texture="tiles" texuniform="true" texrepeat="1 1" rgba="1 0.7 0.75 1"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0 0 5" dir="0.4 0.25 -1" directional="true" castshadow="false" diffuse="0.5 0.5 0.5"/>
+    <geom name="floor" type="plane" size="0 0 0.05" material="hall"/>
+    <geom class="room_floor" pos="-5.25 4.05 0" size="2.75 2.45 0.001" material="room_a"/>
+    <geom class="room_floor" pos="0.5 4.05 0" size="3 2.45 0.001" material="room_b"/>
+    <geom class="room_floor" pos="5.75 4.05 0" size="2.25 2.45 0.001" material="room_c"/>
+    <geom class="room_floor" pos="-3.5 -4.05 0" size="4.5 2.45 0.001" material="room_d"/>
+    <geom class="room_floor" pos="4.5 -4.05 0" size="3.5 2.45 0.001" material="room_e"/>
+
+    <!-- Tường bao -->
+    <geom class="wall" pos="0 6.58 1" size="8.16 0.08 1"/>
+    <geom class="wall" pos="0 -6.58 1" size="8.16 0.08 1"/>
+    <geom class="wall" pos="8.08 0 1" size="0.08 6.5 1"/>
+    <geom class="wall" pos="-8.08 0 1" size="0.08 6.5 1"/>
+
+    <!-- Vách hành lang phía trái, cửa vào A, B, C -->
+    <geom class="wall" pos="-7.15 1.6 1" size="0.85 0.08 1"/>
+    <geom class="wall" pos="-2 1.6 1" size="2.7 0.08 1"/>
+    <geom class="wall" pos="3.75 1.6 1" size="1.45 0.08 1"/>
+    <geom class="wall" pos="7.4 1.6 1" size="0.6 0.08 1"/>
+
+    <!-- Vách hành lang phía phải, cửa vào D, E -->
+    <geom class="wall" pos="-6.4 -1.6 1" size="1.6 0.08 1"/>
+    <geom class="wall" pos="0 -1.6 1" size="3.2 0.08 1"/>
+    <geom class="wall" pos="6.4 -1.6 1" size="1.6 0.08 1"/>
+
+    <!-- Vách A | B -->
+    <geom class="wall" pos="-2.5 2.84 1" size="0.08 1.16 1"/>
+    <geom class="wall" pos="-2.5 6.05 1" size="0.08 0.45 1"/>
+
+    <!-- Vách B | C -->
+    <geom class="wall" pos="3.5 2.14 1" size="0.08 0.46 1"/>
+    <geom class="wall" pos="3.5 5.35 1" size="0.08 1.15 1"/>
+
+    <!-- Vách D | E -->
+    <geom class="wall" pos="1 -5.9 1" size="0.08 0.6 1"/>
+    <geom class="wall" pos="1 -2.69 1" size="0.08 1.01 1"/>
+
+    <!-- A: giường, tủ áo -->
+    <geom type="box" pos="-6.95 5.6 0.25" size="1 0.8 0.25" rgba="0.3 0.45 0.8 1"/>
+    <geom type="box" pos="-7.92 5.6 0.5" size="0.05 0.85 0.5" rgba="0.4 0.25 0.15 1"/>
+    <geom type="box" pos="-2.88 2.6 0.9" size="0.3 0.6 0.9" rgba="0.5 0.33 0.2 1"/>
+    <!-- B: ghế sofa, cột tròn, kệ sách -->
+    <geom type="box" pos="-0.5 6 0.22" size="1 0.45 0.22" rgba="0.8 0.3 0.2 1"/>
+    <geom type="box" pos="-0.5 6.38 0.45" size="1 0.1 0.45" rgba="0.7 0.25 0.17 1"/>
+    <geom type="cylinder" pos="-0.6 3.4 1" size="0.2 1" rgba="0.95 0.95 0.95 1"/>
+    <geom type="box" pos="3.22 5.5 0.9" size="0.2 0.7 0.9" rgba="0.45 0.3 0.2 1"/>
+    <!-- C: bếp chữ L, tủ lạnh -->
+    <geom type="box" pos="7.7 4.6 0.45" size="0.3 1.9 0.45" rgba="0.85 0.85 0.85 1"/>
+    <geom type="box" pos="5.9 6.2 0.45" size="1.5 0.3 0.45" rgba="0.85 0.85 0.85 1"/>
+    <geom type="box" pos="3.95 6.12 0.9" size="0.35 0.35 0.9" rgba="0.35 0.4 0.45 1"/>
+    <!-- D: hai cột vuông, kệ kho, thùng hàng -->
+    <geom type="box" pos="-6 -4.2 1" size="0.2 0.2 1" rgba="0.95 0.95 0.95 1"/>
+    <geom type="box" pos="-1.8 -4.2 1" size="0.2 0.2 1" rgba="0.95 0.95 0.95 1"/>
+    <geom type="box" pos="-3.2 -6.28 0.9" size="1.3 0.2 0.9" rgba="0.3 0.35 0.4 1"/>
+    <geom type="box" pos="-7.5 -6 0.4" size="0.45 0.45 0.4" rgba="0.75 0.55 0.3 1"/>
+    <geom type="box" pos="-7.55 -6.05 1.1" size="0.3 0.3 0.3" euler="0 0 0.3" rgba="0.7 0.5 0.27 1"/>
+    <!-- E: tủ hồ sơ, thùng đặt xéo, thùng phuy -->
+    <geom type="box" pos="7.72 -4 0.65" size="0.25 1.1 0.65" rgba="0.35 0.5 0.45 1"/>
+    <geom type="box" pos="5 -5.3 0.5" size="0.45 0.45 0.5" euler="0 0 0.5" rgba="0.75 0.55 0.3 1"/>
+    <geom type="cylinder" pos="1.55 -2.15 0.45" size="0.3 0.45" rgba="0.2 0.4 0.75 1"/>
+    <!-- Hành lang: tủ giày, chậu cây -->
+    <geom type="box" pos="-7.3 -1.3 0.5" size="0.6 0.2 0.5" rgba="0.5 0.33 0.2 1"/>
+    <geom type="cylinder" pos="7.6 1.1 0.5" size="0.25 0.5" rgba="0.2 0.55 0.25 1"/>
+  </worldbody>
+</mujoco>

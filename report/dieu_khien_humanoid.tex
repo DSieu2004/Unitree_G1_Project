@@ -1,0 +1,920 @@
+% Biên dịch: tectonic dieu_khien_humanoid.tex  (cần XeTeX hoặc LuaTeX vì có tiếng Việt)
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{fontspec}
+\usepackage{amsmath,amssymb,bm,booktabs,graphicx,xcolor,float,enumitem,caption,fancyvrb,tabularx}
+\usepackage[most]{tcolorbox}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\usepackage[hidelinks]{hyperref}
+\graphicspath{{figures/}}
+
+\definecolor{main}{HTML}{1F6FB4}
+\definecolor{warm}{HTML}{D1622B}
+\hypersetup{colorlinks,linkcolor=main,urlcolor=main,citecolor=main,
+  pdftitle={Thuật toán điều khiển robot humanoid}}
+\renewcommand{\contentsname}{Mục lục}
+\renewcommand{\figurename}{Hình}
+\renewcommand{\tablename}{Bảng}
+\renewcommand{\refname}{Tài liệu tham khảo}
+\captionsetup{font=small,labelfont=bf}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt}
+\emergencystretch=2em
+\setlist{itemsep=2pt,topsep=2pt}
+\newtcolorbox{note}[1]{before skip=8pt,after skip=10pt,colback=main!5,colframe=main!70,title={#1},fonttitle=\bfseries,
+  boxrule=0.5pt,arc=2pt,left=6pt,right=6pt}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\norm}[1]{\lVert #1\rVert}
+\tikzset{box/.style={draw=main,fill=main!6,rounded corners=2pt,align=center,minimum height=9mm,font=\small,inner sep=5pt},
+  arr/.style={-{Stealth},thick},lab/.style={font=\footnotesize,align=center}}
+
+\title{\bfseries Thuật toán điều khiển robot Humanoid\\[4pt]
+  \large Học từ mô phỏng Unitree G1 trong MuJoCo}
+\author{}
+\date{Tháng 12 năm 2026}
+
+\begin{document}
+\maketitle
+\vspace{-12mm}
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{modes.png}
+  \caption{G1 trong mô phỏng của bạn: đứng, đi, nhảy Dance 102 và đang đứng dậy.}
+\end{figure}
+
+Tài liệu này giải thích robot G1 trong workspace của bạn giữ thăng bằng, đi, nhảy và đứng dậy bằng cách nào.
+Bạn cần biết đạo hàm, ma trận và một ít Python. Các đồ thị đều đo từ chính mô phỏng này, trừ Hình \ref{fig:mpc} là mô hình toán.
+Thông số huấn luyện lấy từ mã nguồn \code{unitree\_rl\_lab} của hãng \cite{unitree}.
+
+\textbf{Ý chính:} một neural network nhìn cảm biến 50 lần mỗi giây và chọn \emph{góc đích} cho 29 khớp.
+Bộ PD ở từng khớp biến góc đích thành mô-men. Mạng học được cách chọn nhờ thử và sai hàng tỉ bước trong mô phỏng,
+bằng thuật toán PPO.
+
+\setcounter{tocdepth}{1}
+{\makeatletter\renewcommand*{\@pnumwidth}{1.6em}\def\addvspace#1{}\makeatother\setlength{\parskip}{1pt}\tableofcontents}
+\newpage
+
+%------------------------------------------------------------------
+\section{Vì sao điều khiển humanoid khó?}
+
+Cánh tay công nghiệp được bắt chặt xuống sàn, còn humanoid thì không. Từ đó sinh ra ba khó khăn:
+
+\begin{itemize}
+  \item \textbf{Underactuated (số motor ít hơn số bậc tự do).} G1 có 29 motor nhưng có $29+6=35$ bậc tự do. Sáu bậc còn lại là vị trí và
+  hướng của hông trong không gian, không motor nào kéo trực tiếp được.
+  \item \textbf{Chỉ điều khiển được qua tiếp xúc.} Muốn thân người dịch sang trái, robot phải đạp sàn sang phải.
+  Bàn chân chỉ đẩy được chứ không kéo được sàn, và sẽ trượt nếu đạp ngang quá mạnh.
+  \item \textbf{Tiếp xúc bật tắt liên tục.} Mỗi lần nhấc hay đặt chân, phương trình chuyển động lại đổi.
+\end{itemize}
+
+\subsection{Floating-base dynamics}
+
+Gọi $\bm q$ là vị trí của hông và 29 khớp, $\bm v\in\mathbb R^{35}$ là vận tốc tương ứng. Phương trình chuyển động \cite{featherstone}:
+\begin{equation}
+  \bm M(\bm q)\,\dot{\bm v} + \bm h(\bm q,\bm v) =
+  \underbrace{\begin{bmatrix}\bm 0_{6\times 29}\\ \bm I_{29}\end{bmatrix}}_{\bm S^\top}\bm\tau
+  + \sum_{i}\bm J_i(\bm q)^\top \bm f_i
+  \label{eq:dyn}
+\end{equation}
+
+\begin{itemize}
+  \item $\bm M$: mass matrix (ma trận quán tính); $\bm h$: trọng lực, lực ly tâm và Coriolis.
+  \item $\bm\tau\in\mathbb R^{29}$: mô-men các motor.
+  \item $\bm f_i$: lực sàn tác dụng tại điểm tiếp xúc $i$; $\bm J_i$: ma trận Jacobian của điểm đó.
+\end{itemize}
+
+Sáu hàng đầu của $\bm S^\top$ bằng 0. Nghĩa là \emph{hông chỉ chuyển động được nhờ trọng lực, lực tiếp xúc và phản lực quán tính của tay chân}.
+
+Lực tiếp xúc phải nằm trong \textbf{friction cone} (nón ma sát):
+\begin{equation}
+  f_z \ge 0,\qquad \sqrt{f_x^2+f_y^2}\le \mu f_z .
+  \label{eq:cone}
+\end{equation}
+
+%------------------------------------------------------------------
+\section{Balance: CoM, ZMP và Capture Point}
+
+Mục này trả lời một câu hỏi: \emph{làm sao để không ngã?} Bạn chỉ cần nhớ bốn khái niệm. Hãy đứng dậy và thử luôn với cơ thể mình.
+
+\subsection{Center of Mass (CoM): điểm đại diện cho sức nặng}
+
+Đặt cây thước nằm ngang trên một ngón tay. Chỉ có một chỗ làm thước không rơi, đó là ngay dưới CoM của nó. \textbf{CoM} (trọng tâm) là điểm mà ta có thể coi như toàn bộ sức nặng dồn vào đó.
+
+Khi bạn đứng thẳng, CoM ở khoảng bụng dưới. Với G1, nó cách sàn khoảng 0,71 m. CoM không cố định: giơ tay phải ra thì CoM lệch sang phải một chút.
+
+\subsection{Support polygon: vùng chân đỡ được}
+
+Hãy tưởng tượng căng một sợi dây thun quanh các bàn chân đang chạm sàn. Vùng bên trong sợi dây là \textbf{support polygon}.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=0.95]
+  \tikzset{ft/.style={draw=main,fill=main!30,rounded corners=3pt},poly/.style={draw=green!45!black,fill=green!12,thick,dashed,rounded corners=4pt}}
+  \begin{scope}
+    \draw[poly] (-1.1,-0.85) rectangle (1.1,0.85);
+    \draw[ft] (-1,-0.75) rectangle (-0.5,0.75); \draw[ft] (0.5,-0.75) rectangle (1,0.75);
+    \fill (0,0) circle (2.5pt) node[above,lab]{CoM};
+    \node[lab] at (0,-1.45) {Hai chân: vùng rộng\\\textbf{đứng yên dễ}};
+  \end{scope}
+  \begin{scope}[xshift=5cm]
+    \draw[poly] (-1.1,-0.85) rectangle (-0.4,0.85);
+    \draw[ft] (-1,-0.75) rectangle (-0.5,0.75);
+    \fill (-0.75,0) circle (2.5pt); \node[lab,right] at (-0.4,0) {CoM};
+    \node[lab] at (-0.2,-1.45) {Một chân, CoM trên bàn chân\\\textbf{đứng yên được, nhưng khó}};
+  \end{scope}
+  \begin{scope}[xshift=10.3cm]
+    \draw[poly] (-1.1,-0.85) rectangle (-0.4,0.85);
+    \draw[ft] (-1,-0.75) rectangle (-0.5,0.75);
+    \fill[warm] (0.3,0) circle (2.5pt) node[above,lab,text=black]{CoM};
+    \draw[arr,warm] (0.42,0)--(1.2,0);
+    \node[lab] at (0,-1.45) {Một chân, CoM ở ngoài\\\textbf{bắt đầu ngã}};
+  \end{scope}
+\end{tikzpicture}
+\caption{Nhìn từ trên xuống. Xanh dương là bàn chân, xanh lá là support polygon.}
+\end{figure}
+
+\textbf{Thử ngay:} đứng hai chân rồi từ từ nhấc chân phải. Trước khi nhấc, người bạn tự nghiêng sang trái. Đó là bạn đang đưa CoM vào trên bàn chân trái.
+
+\textbf{Quy tắc 1:} muốn đứng \emph{yên}, CoM phải nằm phía trên support polygon.
+
+\subsection{Center of Pressure (CoP), còn gọi là ZMP: chỗ chân đang tì xuống}
+
+\textbf{Thử ngay:} đứng yên, nghiêng nhẹ ra trước. Bạn thấy sức nặng dồn lên mũi chân. Ngả ra sau thì nó dồn về gót. Điểm mà sức nặng đang tì xuống chính là \textbf{CoP}.
+
+Hãy cho G1 (35 kg) đứng mỗi chân trên một cái cân, hai chân cách nhau 24 cm:
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}ccl@{}}
+\toprule
+\textbf{Cân trái} & \textbf{Cân phải} & \textbf{CoP ở đâu?}\\ \midrule
+17,5 kg & 17,5 kg & chính giữa hai chân\\
+28 kg & 7 kg & lệch về chân trái, cách chân trái khoảng 5 cm\\
+35 kg & 0 kg & ngay dưới chân trái, nên chân phải nhấc lên được\\
+\bottomrule
+\end{tabular}
+\caption{Chân nào đỡ nặng hơn thì CoP gần chân đó hơn.}
+\end{table}
+
+\textbf{Quy tắc 2:} CoP không bao giờ ra khỏi support polygon, vì không có bàn chân ở đó thì lấy gì mà tì. Khi CoP ra tới mép bàn chân, chân bắt đầu lật.
+
+\begin{note}{Còn ZMP là gì?}
+\textbf{Zero-Moment Point (ZMP)} \cite{zmp} là tên khác của cùng điểm đó khi robot đứng trên sàn phẳng. Nó có tên này vì tại đó lực của sàn không tạo ra mô-men làm bàn chân lật.
+Sách robot hay dùng ZMP khi \emph{lên kế hoạch}, và CoP khi \emph{đo} bằng cảm biến. Đọc thấy chữ nào, bạn cứ hiểu là ``điểm chân đang tì xuống''.
+\end{note}
+
+\textbf{Đừng nhầm hai điểm này:} CoM thuộc về \emph{thân người}, ta không điều khiển trực tiếp được. CoP nằm \emph{dưới bàn chân}, ta dời được ngay bằng cổ chân hoặc bằng cách dồn lực sang một chân.
+
+\subsection{CoP điều khiển CoM: trò dựng cây chổi}
+
+Dựng cây chổi trên đầu ngón tay. Chổi là thân người, ngón tay là CoP. Ngón tay lệch sang trái thì chổi đổ sang \emph{phải}. Humanoid cũng vậy:
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=0.95]
+  \foreach \x/\p/\a/\t in {0/-0.45/1/{CoP ở bên trái CoM\\CoM bị đẩy sang \textbf{phải}},5/0/0/{CoP ngay dưới CoM\\CoM \textbf{không bị đẩy}},10/0.45/-1/{CoP ở bên phải CoM\\CoM bị đẩy sang \textbf{trái}}}{
+    \begin{scope}[xshift=\x cm]
+      \draw[thick] (-1.6,0)--(1.6,0);
+      \fill[main!30,draw=main,rounded corners=1.5pt] (-0.75,0) rectangle (0.75,0.14);
+      \draw[very thick,main] (\p,0.14)--(0,1.9);
+      \draw[dashed,gray] (0,1.7)--(0,0.14);
+      \filldraw[fill=main!25,draw=main,thick] (0,1.9) circle (0.18);
+      \node[lab] at (0,2.3) {CoM};
+      \draw[arr,green!45!black,very thick] (\p,-0.6)--(\p,-0.03);
+      \node[lab] at (\p,-0.8) {CoP};
+      \ifnum\a=0\else\draw[arr,warm,very thick] (\a*0.28,1.9)--(\a*1.2,1.9);\fi
+      \node[lab] at (0,-1.45) {\t};
+    \end{scope}}
+\end{tikzpicture}
+\caption{Nhìn từ trước. Mũi tên xanh là lực sàn đỡ, mũi tên cam là hướng CoM bị đẩy. Cả ba hình đều có CoM ngay giữa bàn chân, chỉ khác chỗ chân tì xuống.}
+\end{figure}
+
+\textbf{Quy tắc 3:} CoM luôn bị đẩy \emph{ra xa} CoP. Muốn kéo người về bên trái, hãy tì chân sang bên phải.
+
+Viết thành công thức thì đây là \textbf{Linear Inverted Pendulum Model (LIPM)} \cite{lipm}, tức mô hình cây chổi:
+\begin{equation}
+  \underbrace{\ddot c}_{\text{gia tốc CoM}} = \omega^2\,(\underbrace{c}_{\text{CoM}}-\underbrace{p}_{\text{CoP}}),\qquad \omega=\sqrt{g/z_c}.
+  \label{eq:lip}
+\end{equation}
+$z_c$ là độ cao của CoM. Với G1, $z_c=0{,}71$ m nên $\omega\approx3{,}7$ và $\omega^2\approx13{,}8$.
+
+\textbf{Ví dụ:} CoP ở bên trái CoM 2 cm thì CoM tăng tốc sang phải $13{,}8\cdot0{,}02\approx0{,}28$ m/s$^2$. Lệch gấp đôi thì bị đẩy mạnh gấp đôi. Vì vậy phải sửa sớm: cứ mỗi $1/\omega\approx0{,}27$ s không sửa, độ lệch có thể tăng gần gấp ba.
+
+\subsection{Capture Point: phải đặt chân ở đâu để khỏi ngã?}
+
+Bạn đứng trên xe buýt, xe thắng gấp. Thắng nhẹ thì bạn chỉ cần ghì mũi chân. Thắng mạnh thì phải bước lên một bước, và càng mạnh thì bước càng dài. \textbf{Capture Point} \cite{capture} là chỗ cần tì chân để dừng lại được:
+\begin{equation}
+  \underbrace{\xi}_{\text{Capture Point}} = \underbrace{c}_{\text{CoM đang ở đâu}}+\underbrace{\frac{\dot c}{\omega}}_{\text{cộng thêm vì đang trôi}}
+  \label{eq:cp}
+\end{equation}
+$\dot c$ là vận tốc của CoM. Đứng yên thì $\dot c=0$ và Capture Point ở ngay dưới CoM. Trôi càng nhanh thì nó càng chạy ra xa.
+
+G1 đứng hai chân, mép ngoài bàn chân cách giữa người khoảng 15 cm. Khi bị đẩy ngang:
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}ccl@{}}
+\toprule
+\textbf{Vận tốc bị đẩy} & \textbf{Capture Point} & \textbf{Phải làm gì?}\\ \midrule
+0,2 m/s & 5 cm & còn trong vùng chân đỡ: chỉ cần tì chân\\
+0,5 m/s & 13 cm & sát mép: tì hết cỡ, rất dễ ngã\\
+1,0 m/s & 27 cm & đã ra ngoài: phải bước một bước\\
+\bottomrule
+\end{tabular}
+\caption{Capture Point tính từ giữa người, theo công thức \eqref{eq:cp}.}
+\end{table}
+
+\textbf{Quy tắc 4:} Capture Point còn trong support polygon thì tì chân là đủ. Nó ra ngoài thì phải bước chân (hoặc vung tay, gập người).
+
+\begin{note}{Vì sao công thức đúng? (có thể bỏ qua khi đọc lần đầu)}
+Lấy đạo hàm \eqref{eq:cp} rồi thay \eqref{eq:lip} vào:
+\[\dot\xi=\dot c+\frac{\ddot c}{\omega}=\dot c+\omega(c-p)=\omega\,(\xi-p).\]
+Đặt CoP đúng tại $\xi$, tức $p=\xi$, thì $\dot\xi=0$: Capture Point đứng yên, và CoM từ từ dừng lại ngay trên nó.
+\end{note}
+
+\subsection{Xem G1 áp dụng khi đi}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\linewidth]{balance.pdf}
+  \caption{Vị trí ngang khi G1 đi 0,5 m/s, đo trong mô phỏng. Hai đường chấm là hai cổ chân.}
+  \label{fig:balance}
+\end{figure}
+
+Đọc Hình \ref{fig:balance} theo từng đường:
+\begin{enumerate}
+  \item \textbf{Xám (CoP)} nhảy từ chân này sang chân kia, vì G1 lần lượt tì lên từng chân.
+  \item \textbf{Đen (CoM)} chỉ lắc nhẹ ở giữa. CoP ở chân trái thì đẩy CoM sang phải, rồi CoP ở chân phải lại đẩy về (quy tắc 3).
+  \item \textbf{Xanh lá (Capture Point)} cũng bị đẩy qua đẩy lại, và không bao giờ vượt ra ngoài hai chân. Vì vậy G1 không ngã.
+\end{enumerate}
+Đi bộ giống như \emph{liên tục bắt đầu ngã rồi đỡ lại bằng chân kia}. Policy của G1 tự học được điều này, không ai dạy nó các công thức trên.
+
+\begin{note}{Tóm tắt mục 2}
+\begin{tabular}{@{}ll@{}}
+\textbf{CoM} & sức nặng của người dồn ở đâu\\
+\textbf{Support polygon} & vùng mà chân đỡ được\\
+\textbf{CoP / ZMP} & chân đang tì xuống chỗ nào\\
+\textbf{Capture Point} & phải tì chân ở đâu để dừng lại được
+\end{tabular}
+
+\medskip
+\textbf{Tự kiểm tra:} G1 bị đẩy và đang trôi sang trái. CoP cần ở bên trái hay bên phải CoM để hãm lại?\\
+\textbf{Đáp án:} bên trái. CoM bị đẩy ra xa CoP, nên CoP ở bên trái sẽ đẩy nó về bên phải.
+\end{note}
+
+%------------------------------------------------------------------
+\section{Model-based Control và Reinforcement Learning}
+
+\subsection{Model-based Control (không dùng trong project này)}
+
+Ý tưởng: ta đã biết phương trình của robot, vậy cứ dùng nó để \emph{tính} ra lực cần thiết. Giải thẳng phương trình \eqref{eq:dyn} cho cả giây sắp tới thì quá nặng,
+nên người ta chia thành nhiều tầng. Tầng trên nhìn xa nhưng dùng mô hình đơn giản, tầng dưới chỉ nhìn hiện tại nhưng dùng mô hình đầy đủ.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+  \tikzset{b/.style={box,minimum width=37mm,minimum height=10mm}}
+  \node[box] (cmd) {Lệnh vận tốc\\$(v_x,v_y,\omega_z)$};
+  \node[b,right=15mm of cmd] (fp) {\textbf{Footstep Planner}\\mỗi bước chân};
+  \node[b,right=20mm of fp] (mpc) {\textbf{MPC}\\LIPM, 50--100 Hz};
+  \node[b,below=9mm of fp] (sw) {\textbf{Swing trajectory}\\đường đi của chân bước};
+  \node[b,below=9mm of mpc] (wbc) {\textbf{WBC}\\QP, 500--1000 Hz};
+  \node[b,below=10mm of wbc] (pd) {\textbf{PD + feedforward}\\từng khớp};
+  \node[b,below=7mm of pd,draw=warm,fill=warm!8] (rb) {\textbf{Robot}\\+ tiếp xúc với sàn};
+  \node[box,draw=green!45!black,fill=green!6] (se) at (cmd |- rb) {\textbf{State Estimator}\\EKF};
+  \draw[arr] (cmd)--(fp);
+  \draw[arr] (fp)--node[above,lab]{lịch đặt chân}(mpc);
+  \draw[arr] (fp)--node[right,lab]{chỗ đặt chân}(sw);
+  \draw[arr] (sw)--node[above,lab]{$\ddot{\bm x}^{\text{des}}_{\text{chân}}$}(wbc);
+  \draw[arr] (mpc)--node[right,lab]{$\ddot{\bm c}^{\,\text{des}}$, CoP}(wbc);
+  \draw[arr] (wbc)--node[right,lab,pos=.62]{$\bm\tau^{\text{ff}},\,\bm q^{\text{des}},\,\dot{\bm q}^{\text{des}}$}(pd);
+  \draw[arr] (pd)--node[right,lab]{$\bm\tau$}(rb);
+  \draw[arr,green!45!black] (rb)--node[above,lab,text=black]{IMU, encoder, cảm biến lực chân}(se);
+  \draw[arr,green!45!black] (rb.east)--++(7mm,0)|-node[pos=.25,right,lab,text=black]{$\bm q,\dot{\bm q}$}(pd.east);
+  \draw[dashed,gray,thick,rounded corners=3pt] ($(fp.north west)+(-4mm,3mm)$) rectangle ($(wbc.south east)+(4mm,-3mm)$);
+  \draw[arr,green!45!black] (se.north)|-node[pos=.25,right,lab,text=black]{$\bm c,\dot{\bm c},\bm q,\bm v$\\cho cả 4 khối}($(sw.west)+(-4mm,0)$);
+  \node[lab,gray!70!black,above] at ($(fp.north west)!0.5!(mpc.north east)+(0,3mm)$) {Với Reinforcement Learning, một policy thay cả khung này};
+\end{tikzpicture}
+\caption{Sơ đồ khối của một bộ điều khiển Model-based điển hình. Đường xanh lá là feedback. Tần số là mức thường gặp, mỗi robot một khác. Policy của G1 đọc thẳng cảm biến nên cũng không cần State Estimator riêng.}
+\label{fig:mb}
+\end{figure}
+
+\textbf{State Estimator: robot đang ở trạng thái nào?}
+Không cảm biến nào đo trực tiếp vận tốc của thân. Mẹo phổ biến: chân đang chống thì đứng yên, nên từ góc và vận tốc các khớp của chân đó tính ngược ra được vận tốc của hông.
+Extended Kalman Filter (EKF) trộn kết quả này với IMU. Nếu chân trượt thì giả thiết sai, và mọi khối phía sau sai theo.
+
+\textbf{Footstep Planner: đặt chân ở đâu?}
+Một công thức đơn giản và nổi tiếng là Raibert heuristic \cite{raibert}:
+\begin{equation}
+  \bm p_{\text{chân}}=\bm p_{\text{hông}}+\underbrace{\frac{T_s}{2}\,\bm v}_{\text{giữ tốc độ}}+\underbrace{k\,(\bm v-\bm v^{\text{lệnh}})}_{\text{sửa sai số}},
+  \label{eq:raibert}
+\end{equation}
+với $T_s$ là thời gian một chân chống. Đang đi nhanh hơn lệnh thì đặt chân xa hơn về phía trước để hãm lại.
+Ví dụ $T_s=0{,}3$ s, $k=0{,}1$ s, $v=0{,}6$ và lệnh $0{,}5$ m/s: chân đặt trước hông $0{,}09+0{,}01=0{,}10$ m.
+
+\textbf{Model Predictive Control (MPC): CoM nên chuyển động ra sao?}
+Nghiệm chính xác của LIPM \eqref{eq:lip} sau một chu kỳ $T$, khi giữ nguyên CoP $p_k$:
+\begin{equation}
+  \underbrace{\begin{bmatrix}c_{k+1}\\ \dot c_{k+1}\end{bmatrix}}_{\bm x_{k+1}}=
+  \underbrace{\begin{bmatrix}\cosh\omega T&\frac1\omega\sinh\omega T\\ \omega\sinh\omega T&\cosh\omega T\end{bmatrix}}_{\bm A}\bm x_k+
+  \underbrace{\begin{bmatrix}1-\cosh\omega T\\-\omega\sinh\omega T\end{bmatrix}}_{\bm B}p_k .
+  \label{eq:lipd}
+\end{equation}
+Nhờ \eqref{eq:lipd}, ta tính trước được CoM sẽ đi đâu với mọi dãy CoP. MPC tìm dãy tốt nhất \cite{preview,wieber,mpc}:
+\begin{equation}
+  \min_{p_0,\dots,p_{N-1}}\ \sum_{k=0}^{N-1}\norm{\bm x_{k+1}-\bm x^{\text{ref}}_{k+1}}_{\bm Q}^2+R\,(p_k-p^{\text{ref}}_k)^2
+    \quad\text{với}\quad p_k\in\text{support polygon}.
+\end{equation}
+Robot chỉ dùng $p_0$, rồi 10--20 ms sau đo lại và giải lại từ đầu. Nhờ vậy MPC phản ứng được với cú đẩy bất ngờ.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\linewidth]{mpc.pdf}
+  \caption{MPC tự viết cho LIPM (\code{report/mpc\_lipm.py}): bước tại chỗ, nhìn trước 1,2 s. Đây là mô hình toán, không phải G1.
+  Khi bị đẩy, MPC dời CoP ra sát mép bàn chân để kéo Capture Point về.}
+  \label{fig:mpc}
+\end{figure}
+
+Trong Hình \ref{fig:mpc}, chỗ đặt chân là cố định. MPC chịu được cú đẩy 0,1 m/s nhưng ngã ở 0,15 m/s, vì CoP đã hết chỗ để dời.
+Muốn chịu cú đẩy mạnh hơn thì phải đổi chỗ đặt chân, đó là việc của \eqref{eq:raibert} hoặc của Capture Point \eqref{eq:cp}.
+
+\textbf{Whole-Body Control (WBC): mỗi motor cần bao nhiêu lực?}
+MPC chỉ nói ``CoM cần gia tốc thế này'', Swing trajectory chỉ nói ``chân bước cần tới đây''. WBC biến các yêu cầu đó thành lực ở hai chân và mô-men ở 29 khớp, bằng cách giải một bài toán Quadratic Programming (QP)
+500--1000 lần mỗi giây. Mục \ref{sec:wbc} giải thích từng bước.
+
+\begin{note}{Ví dụ số: chia lực cho hai chân}
+G1 nặng 35,1 kg, đứng yên cần tổng lực đỡ $35{,}1\cdot9{,}81\approx344$ N. Nếu MPC muốn CoP cách chân trái 30\% khoảng cách hai chân, thì
+chân trái đỡ $70\%\approx241$ N và chân phải đỡ $30\%\approx103$ N. CoP đi dần sang trái cũng chính là dồn trọng lượng sang chân trái để nhấc chân phải.
+\end{note}
+
+\textbf{PD + feedforward: thực hiện ở từng khớp.}
+\begin{equation}
+  \bm\tau=\bm\tau^{\text{ff}}+\bm k_p(\bm q^{\text{des}}-\bm q)+\bm k_d(\dot{\bm q}^{\text{des}}-\dot{\bm q}).
+\end{equation}
+WBC đã tính sẵn lực cần thiết $\bm\tau^{\text{ff}}$, PD chỉ sửa phần sai lệch nhỏ. So với \eqref{eq:pd}, policy của G1 không có $\bm\tau^{\text{ff}}$, nên phải tạo lực bằng cách đặt lệch góc đích.
+
+\textbf{Gộp lại, khi G1 bị xô sang trái:} State Estimator thấy $\dot c$ tăng, MPC dời CoP sang trái, Footstep Planner đặt chân trái ra xa hơn,
+WBC tính mô-men cho 29 khớp, PD thực hiện. Vài mili giây sau, vòng lặp chạy lại.
+
+\subsection{Whole-Body Control (WBC) chi tiết}
+\label{sec:wbc}
+
+\textbf{Bài toán.} Muốn CoM dịch sang trái 5 cm thì hông, gối, cổ chân của cả hai chân phải phối hợp thế nào? Có vô số cách. WBC chọn cách làm tốt nhất mọi yêu cầu,
+mà vẫn đúng vật lý và không vượt giới hạn của robot.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+  \tikzset{t/.style={box,minimum width=44mm,minimum height=7.5mm}}
+  \node[t] (a) {Task CoM (từ MPC)};
+  \node[t,below=2mm of a] (b) {Task giữ hông thẳng};
+  \node[t,below=2mm of b] (c) {Task chân bước};
+  \node[t,below=2mm of c] (d) {Task giữ tư thế khớp};
+  \node[box,right=20mm of $(b.east)!0.5!(c.east)$,minimum height=22mm,minimum width=32mm] (qp) {\textbf{QP}\\tìm $\dot{\bm v},\bm f$\\tốt nhất};
+  \node[box,right=14mm of qp] (id) {\textbf{Inverse}\\\textbf{dynamics}\\tính $\bm\tau$};
+  \node[box,right=11mm of id,draw=warm,fill=warm!8] (r) {\textbf{Robot}};
+  \foreach \n/\w/\y in {a/1/7,b/2/2.5,c/3/-2.5,d/4/-7} \draw[arr] (\n.east)--node[above,lab,pos=.35]{$w_\w$}($(qp.west)+(0,\y mm)$);
+  \node[box,draw=warm,fill=white,above=7mm of qp] (con) {Động lực học, chân không trượt,\\friction cone, giới hạn motor};
+  \draw[arr,warm] (con)--node[right,lab,text=black]{ràng buộc}(qp);
+  \draw[arr] (qp)--node[above,lab]{$\dot{\bm v},\bm f$}(id);
+  \draw[arr] (id)--node[above,lab]{$\bm\tau$}(r);
+  \draw[arr,green!45!black] (r.south)--++(0,-13mm)-|node[pos=.25,below,lab,text=black]{$\bm q,\bm v$ (cập nhật các task, $\bm M,\bm h,\bm J$)}(qp.south);
+\end{tikzpicture}
+\caption{Bên trong khối WBC.}
+\end{figure}
+
+\subsubsection*{Bước 1: viết mỗi yêu cầu thành một task}
+
+Một điểm $\bm x$ bất kỳ trên robot (CoM, bàn chân, hông\dots) liên hệ với các khớp qua Jacobian $\bm J$:
+\begin{equation}
+  \dot{\bm x}=\bm J\bm v\quad\Rightarrow\quad \ddot{\bm x}=\bm J\dot{\bm v}+\dot{\bm J}\bm v .
+\end{equation}
+Gia tốc mong muốn là gia tốc của quỹ đạo mẫu, cộng phần sửa sai kiểu PD:
+\begin{equation}
+  \ddot{\bm x}^{\text{des}}=\ddot{\bm x}^{\text{ref}}+K_p(\bm x^{\text{ref}}-\bm x)+K_d(\dot{\bm x}^{\text{ref}}-\dot{\bm x}).
+\end{equation}
+
+Ví dụ CoM đang đứng yên, lệch 1 cm so với đích cũng đứng yên. Với $K_p=60$ thì $\ddot c^{\text{des}}=60\cdot0{,}01=0{,}6$ m/s$^2$.
+PD ở đây tạo ra \emph{gia tốc}, còn PD ở khớp \eqref{eq:pd} tạo ra \emph{mô-men}.
+
+\subsubsection*{Bước 2: liệt kê những điều không được vi phạm}
+
+\begin{itemize}
+  \item \textbf{Động lực học.} Tách phương trình \eqref{eq:dyn} thành 6 hàng của hông và 29 hàng của khớp:
+  \begin{align}
+    \bm M_{\text{hông}}\dot{\bm v}+\bm h_{\text{hông}}&=\textstyle\sum_i\bm J_{i,\text{hông}}^\top\bm f_i, \label{eq:wbcbase}\\
+    \bm\tau&=\bm M_{\text{khớp}}\dot{\bm v}+\bm h_{\text{khớp}}-\textstyle\sum_i\bm J_{i,\text{khớp}}^\top\bm f_i. \label{eq:id}
+  \end{align}
+  Hàng hông không có motor, nên \eqref{eq:wbcbase} là ràng buộc thật sự: gia tốc phải khớp với lực sàn.
+  Còn \eqref{eq:id} cho luôn $\bm\tau$ khi đã biết $\dot{\bm v}$ và $\bm f$ (inverse dynamics), nên $\bm\tau$ không cần là ẩn của QP.
+  \item \textbf{Chân chống không trượt:} gia tốc của bàn chân bằng 0, tức $\bm J_i\dot{\bm v}+\dot{\bm J}_i\bm v=\bm 0$.
+  \item \textbf{Friction cone.} QP cần ràng buộc tuyến tính, nên cone tròn được thay bằng hình chóp 4 cạnh nằm bên trong. Mỗi lực là tổng của 4 cạnh $\bm e_k$ với hệ số không âm:
+  \begin{equation}
+    \bm f_i=\sum_{k=1}^4\beta_{ik}\,\bm e_k,\qquad\beta_{ik}\ge0 .
+  \end{equation}
+  Điều kiện $\beta\ge0$ bảo đảm hai điều: chân chỉ đẩy chứ không kéo sàn, và lực ngang không quá $\mu f_z$.
+  \item \textbf{Giới hạn motor:} $|\bm\tau|\le\bm\tau^{\max}$, với $\bm\tau$ tính theo \eqref{eq:id}.
+\end{itemize}
+
+\subsubsection*{Bước 3: giải QP}
+
+\begin{equation}
+  \min_{\dot{\bm v},\,\bm\beta}\ \sum_j w_j\norm{\bm J_j\dot{\bm v}+\dot{\bm J}_j\bm v-\ddot{\bm x}_j^{\text{des}}}^2\quad\text{với các ràng buộc ở bước 2.}
+  \label{eq:wbcqp}
+\end{equation}
+G1 đứng hai chân có 8 điểm tiếp xúc, nên có $35+8\cdot4=67$ ẩn.
+
+\textbf{Khi các task mâu thuẫn}, trọng số quyết định. Ví dụ một khớp có hai task: task A muốn gia tốc 2 ($w=10$), task B muốn $-1$ ($w=1$). Lời giải là trung bình có trọng số:
+\begin{equation*}
+  \dot v=\frac{10\cdot2+1\cdot(-1)}{10+1}\approx1{,}73 .
+\end{equation*}
+Task A gần như đạt, task B bị hy sinh. Cách khác là \emph{Hierarchical QP}: giải task quan trọng trước, task sau chỉ được dùng phần tự do còn lại \cite{hqp}.
+
+\begin{note}{Một chu kỳ WBC}
+\begin{enumerate}
+  \item Đọc $\bm q,\bm v$; tính $\bm M,\bm h$ và các Jacobian.
+  \item Tính $\ddot{\bm x}^{\text{des}}$ của từng task.
+  \item Giải QP \eqref{eq:wbcqp}, được $\dot{\bm v}$ và lực chân $\bm f$.
+  \item Tính $\bm\tau$ bằng \eqref{eq:id} rồi gửi tới motor. 2 ms sau làm lại từ đầu.
+\end{enumerate}
+\end{note}
+
+\subsubsection*{Thử thật: G1 đứng bằng WBC, không dùng policy}
+
+Script \code{report/wbc\_g1.py} làm đúng các bước trên, chạy 500 Hz theo thời gian mô phỏng. Nó có ba task: CoM ($w=10$), hông thẳng ($w=5$) và tư thế khớp ($w=0{,}001$).
+G1 được yêu cầu đưa CoM sang hai bên 5 cm, đồng thời khuỵu xuống 6 cm. Không ai chỉ cho nó từng khớp phải gập bao nhiêu.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.92\linewidth]{wbc.pdf}
+  \caption{G1 đứng bằng WBC trong MuJoCo. CoM bám đích, sai lệch trung bình 0,08 cm theo phương ngang và 0,31 cm theo chiều cao. WBC tự chia lực cho hai chân và tính mô-men gối.}
+\end{figure}
+
+\begin{note}{Kiểm tra bằng LIPM, lúc $t=5$ s}
+CoM lệch trái $c=5$ cm, gia tốc mong muốn $\ddot c=-0{,}05\,(2\pi/4)^2=-0{,}123$ m/s$^2$. Theo \eqref{eq:lip}, $p=c-\ddot c/\omega^2=0{,}05+0{,}123/13{,}8\approx0{,}059$ m.
+Hai chân ở $\pm0{,}12$ m, nên chân trái đỡ $\dfrac{0{,}12+0{,}059}{0{,}24}\approx75\%$ trọng lượng. Số đo: 249 N trên tổng 334 N, cũng là 75\%.
+\end{note}
+
+\textbf{Trọng số của task tư thế} ảnh hưởng rõ, vì ``giữ nguyên các khớp'' mâu thuẫn với ``khuỵu gối'':
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Trọng số tư thế (\code{--pose}) & 0,3 & 0,03 & 0,003 & 0,0003\\ \midrule
+Sai lệch chiều cao CoM trung bình [cm] & 3,14 & 2,26 & 0,50 & 0,24\\
+\bottomrule
+\end{tabular}
+\caption{Task tư thế càng nặng, G1 càng không chịu khuỵu gối. Nhưng không thể bỏ hẳn task này, vì nó giữ cho tay và các khớp thừa không trôi tự do.}
+\end{table}
+
+\textbf{Giới hạn.} Không bước chân thì CoP không thể ra khỏi mép ngoài bàn chân, ở khoảng $0{,}12+0{,}03=0{,}15$ m:
+\begin{itemize}
+  \item Lắc CoM 11 cm cần CoP tới 13 cm: đứng vững. Lắc 13 cm cần CoP tới 15,3 cm: ngã.
+  \item Đẩy ngang 0,4 m/s đưa Capture Point ra 11 cm: đứng vững. Đẩy 0,6 m/s đưa ra 16 cm: ngã. Policy đang dùng chịu được 1,2 m/s vì nó biết bước chân.
+\end{itemize}
+WBC chỉ tối ưu cho \emph{ngay lúc này}, nó không biết trước là sắp ngã. Vì vậy phía trên cần có MPC và Footstep Planner.
+
+\textbf{Những chỗ script đã đơn giản hóa:} bỏ qua $\dot{\bm J}\bm v$ vì robot chuyển động chậm, lấy trạng thái chính xác từ MuJoCo thay cho State Estimator, gửi thẳng $\bm\tau$ không qua PD, và không có chân bước.
+Script này chỉ dùng cho mô phỏng.
+
+\subsection{Reinforcement Learning (cách G1 đang dùng)}
+
+Thay vì giải bài toán tối ưu khi đang chạy, ta giải trước trong mô phỏng và cất lời giải vào một neural network.
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}lXX@{}}
+\toprule
+ & \textbf{MPC + WBC} & \textbf{Reinforcement Learning (RL)}\\ \midrule
+Cần gì & Mô hình chính xác, ước lượng trạng thái tốt & Bộ mô phỏng nhanh, reward function tốt, GPU\\
+Tính toán lúc chạy & Giải QP liên tục & Vài phép nhân ma trận\\
+Chịu va chạm, trượt chân & Khó, vì lịch tiếp xúc thường định trước & Tốt, nếu đã gặp khi học\\
+Giải thích, chỉnh sửa & Dễ: đổi ràng buộc là thấy kết quả & Khó: đổi reward function rồi học lại\\
+Gặp tình huống lạ & Dự đoán được phần nào & Có thể sai bất ngờ\\
+\bottomrule
+\end{tabularx}
+\caption{So sánh hai trường phái. Nhiều robot hiện nay kết hợp cả hai.}
+\end{table}
+
+%------------------------------------------------------------------
+\section{Control loop của G1}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=9mm and 15mm]
+  \node[box] (cmd) {Lệnh vận tốc\\$(v_x,v_y,\omega_z)$};
+  \node[box,right=of cmd] (pi) {Policy $\pi_\theta$\\neural network\\\textbf{50 Hz}};
+  \node[box,right=of pi] (pd) {PD 29 khớp\\trong MuJoCo\\\textbf{500 Hz}};
+  \node[box,right=of pd] (rb) {Robot\\+ tiếp xúc};
+  \draw[arr] (cmd)--(pi);
+  \draw[arr] (pi)--node[above,lab]{$\bm q^*$}(pd);
+  \draw[arr] (pd)--node[above,lab]{$\bm\tau$}(rb);
+  \draw[arr] (rb.south)--++(0,-1.15)-|node[pos=0.25,below,lab]{IMU: vận tốc góc, hướng trọng lực \quad Encoder: $\bm q,\dot{\bm q}$}(pi.south);
+  \draw[arr] (rb.south)++(0,-0.62)-|node[pos=0.25,above,lab]{$\bm q,\dot{\bm q}$}(pd.south);
+\end{tikzpicture}
+\caption{Hai vòng lồng nhau. Vòng ngoài (policy) quyết định \emph{làm gì}, vòng trong (PD) lo \emph{thực hiện}.}
+\end{figure}
+
+\subsection{PD controller ở từng khớp}
+
+Policy xuất ra vector action $\bm a\in\mathbb R^{29}$. Góc đích của khớp $j$ và mô-men là:
+\begin{align}
+  q_j^* &= q_j^{\text{offset}}+s_j\,a_j, \label{eq:act}\\
+  \tau_j &= \operatorname{clip}\!\big(k_{p,j}(q_j^*-q_j)-k_{d,j}\,\dot q_j,\ \pm\tau_j^{\max}\big). \label{eq:pd}
+\end{align}
+$k_p$ giống độ cứng của lò xo, $k_d$ giống bộ giảm chấn. Khi đi bộ, $s_j=0{,}25$ và $q^{\text{offset}}$ là tư thế đứng hơi khuỵu gối.
+
+\begin{note}{Ví dụ số: một chu kỳ ở khớp gối trái (đo lúc đang đi)}
+Policy xuất $a=-0{,}528$, nên $q^*=0{,}3+0{,}25\cdot(-0{,}528)=0{,}168$ rad.\\
+Cảm biến báo $q=0{,}312$ rad, $\dot q=-0{,}767$ rad/s. Gối có $k_p=150$, $k_d=4$:
+\[\tau=150\,(0{,}168-0{,}312)-4\,(-0{,}767)\approx-18{,}5\text{ Nm},\]
+còn xa giới hạn 139 Nm của motor gối.
+\end{note}
+
+\subsection{Góc đích không phải là góc muốn đạt}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.92\linewidth]{gait.pdf}
+  \caption{G1 đi 0,5 m/s. Trên: lực đỡ ở hai bàn chân. Giữa: góc đích và góc thật của gối trái. Dưới: mô-men gối trái.}
+  \label{fig:gait}
+\end{figure}
+
+Ở Hình \ref{fig:gait}, khi chân trái chống, góc thật luôn lệch khỏi góc đích. Đây không phải lỗi. Theo \eqref{eq:pd}, muốn có mô-men thì \emph{phải} có độ lệch.
+Policy cố ý đặt đích ``sâu'' hơn để lò xo PD tạo đủ lực đỡ thân người. Vì vậy:
+\begin{itemize}
+  \item PD không có khâu tích phân I. Khâu I sẽ triệt tiêu độ lệch mà policy cần.
+  \item Đổi $k_p,k_d$ mà không học lại là đổi luôn ý nghĩa của action.
+\end{itemize}
+
+Hình trên cũng cho thấy chu kỳ bước khoảng 0,59 s, và 34\% thời gian cả hai chân cùng chạm sàn. Lúc đó trọng lượng được chuyển từ chân này sang chân kia.
+
+\subsection{Chọn gain thế nào?}
+
+Với điệu nhảy, gain được tính từ công thức thay vì dò tay. Coi mỗi khớp là hệ khối lượng--lò xo--giảm chấn có quán tính motor $I$:
+\begin{equation}
+  k_p=I\,\omega_n^2,\qquad k_d=2\zeta I\,\omega_n,\qquad s=0{,}25\,\frac{\tau^{\max}}{k_p},
+\end{equation}
+với $\omega_n=2\pi\cdot10$ rad/s và $\zeta=2$ \cite{beyondmimic}. Ví dụ khớp hông pitch có $I=0{,}010177$: $k_p=40{,}2$, $k_d=2{,}56$, và với $\tau^{\max}=88$ Nm thì $s=0{,}548$.
+
+%------------------------------------------------------------------
+\section{Reinforcement Learning và PPO}
+
+\subsection{Phát biểu bài toán}
+
+Ở mỗi bước $t$ (20 ms), robot nhận observation $\bm o_t$, chọn action $\bm a_t\sim\pi_\theta(\cdot\mid\bm o_t)$, nhận điểm thưởng $r_t$.
+Mục tiêu là tìm trọng số $\theta$ của mạng để tổng thưởng về lâu dài lớn nhất:
+\begin{equation}
+  J(\theta)=\E_{\pi_\theta}\Big[\sum_{t=0}^{T}\gamma^t r_t\Big],\qquad \gamma=0{,}99.
+\end{equation}
+$\gamma=0{,}99$ nghĩa là robot quan tâm chủ yếu tới khoảng $1/(1-\gamma)=100$ bước, tức 2 giây sắp tới.
+
+Khi học, policy là phân bố Gaussian $\mathcal N(\bm\mu_\theta(\bm o),\operatorname{diag}(\bm\sigma^2))$ để có thử nghiệm ngẫu nhiên. Khi chạy thật, ta chỉ lấy trung bình $\bm\mu_\theta$.
+
+\subsection{Actor--Critic}
+
+\begin{itemize}
+  \item \textbf{Actor} $\pi_\theta$: chọn action. Đây là phần được xuất ra file \code{policy.onnx}.
+  \item \textbf{Critic} $V_\phi(\bm s)$: đoán tổng thưởng sắp nhận được từ trạng thái hiện tại. Chỉ dùng lúc học.
+\end{itemize}
+Vì chỉ dùng lúc học, critic được xem cả thông tin mà robot thật không đo được, như vận tốc thật của thân. Cách này gọi là \emph{asymmetric actor--critic}.
+
+\subsection{Generalized Advantage Estimation (GAE): action này tốt hơn dự đoán bao nhiêu?}
+
+TD error $\delta_t$ là sai số dự đoán một bước. GAE \cite{gae} gộp nhiều bước thành advantage $\hat A_t$:
+\begin{equation}
+  \delta_t=r_t+\gamma V_\phi(\bm s_{t+1})-V_\phi(\bm s_t),\qquad
+  \hat A_t=\sum_{l\ge0}(\gamma\lambda)^l\,\delta_{t+l},\quad\lambda=0{,}95.
+\end{equation}
+$\hat A_t>0$: action tốt hơn mong đợi, nên tăng xác suất. $\hat A_t<0$ thì giảm.
+
+\subsection{Proximal Policy Optimization (PPO): cải thiện từng bước nhỏ}
+
+Nếu cập nhật quá mạnh, policy có thể hỏng và dữ liệu thu sau đó cũng hỏng theo. PPO \cite{ppo} so sánh policy mới với policy đã thu dữ liệu:
+\begin{equation}
+  \rho_t=\frac{\pi_\theta(\bm a_t\mid\bm o_t)}{\pi_{\theta_{\text{cũ}}}(\bm a_t\mid\bm o_t)},\qquad
+  L^{\text{clip}}=\E\Big[\min\big(\rho_t\hat A_t,\ \operatorname{clip}(\rho_t,1-\epsilon,1+\epsilon)\,\hat A_t\big)\Big],\quad\epsilon=0{,}2.
+\end{equation}
+Khi $\rho_t$ đã tăng quá 1,2 cho một action tốt, gradient bằng 0: không còn lợi gì khi đi xa hơn. Loss đầy đủ:
+\begin{equation}
+  L=-L^{\text{clip}}+c_v\,\E\big[(V_\phi-\hat R_t)^2\big]-c_e\,\E\big[\mathcal H(\pi_\theta)\big],
+  \qquad \hat R_t=\hat A_t+V_{\phi_{\text{cũ}}}(\bm s_t).
+\end{equation}
+Ba số hạng có ba nhiệm vụ:
+\begin{itemize}
+  \item $L^{\text{clip}}$ dạy actor chọn action tốt hơn.
+  \item Sai số bình phương dạy critic đoán điểm chuẩn hơn. Critic đoán sai thì $\hat A_t$ cũng sai.
+  \item Entropy $\mathcal H$ thưởng nhẹ cho sự ngẫu nhiên, để $\bm\sigma$ không co về 0 quá sớm và robot còn chịu thử cái mới.
+\end{itemize}
+Mục \ref{sec:ppo-vd} tính thử từng công thức bằng số.
+
+\begin{note}{Thuật toán PPO với thông số Unitree dùng cho policy đi bộ}
+\textbf{Lặp} tối đa 50\,000 lần:
+\begin{enumerate}
+  \item Cho 4096 robot ảo chạy song song 24 bước (0,48 s), thu $4096\times24=98\,304$ mẫu.
+  \item Tính $\hat A_t$ và $\hat R_t$ bằng critic.
+  \item Chia thành 4 phần, học qua 5 lượt, tức 20 lần cập nhật $\theta,\phi$ ($c_v=1$, $c_e=0{,}01$, chuẩn gradient tối đa 1).
+  \item Tự chỉnh tốc độ học (ban đầu $10^{-3}$) để KL divergence giữa policy mới và cũ ở gần 0,01.
+\end{enumerate}
+Mỗi vòng lặp tương đương 33 phút kinh nghiệm của một robot. Chạy đủ 50\,000 vòng là khoảng 3 năm, nên cần mô phỏng song song trên GPU \cite{rudin}.
+\end{note}
+
+\subsection{PPO qua một ví dụ: G1 bị xô nghiêng sang trái}
+\label{sec:ppo-vd}
+
+Các con số trong ví dụ này được đặt ra cho dễ tính, không phải số đo.
+
+\textbf{Bước 1: thử.} Ở khớp hông, policy đang có trung bình $\mu=0$ và độ lệch $\sigma=0{,}5$. Lần này robot bốc trúng $a=0{,}5$, tức là dang chân trái ra nhiều hơn bình thường,
+và nhờ vậy không ngã. Không có ngẫu nhiên thì robot không bao giờ khám phá ra cú bước này.
+
+\textbf{Bước 2: chấm điểm.} Trước khi bước, critic đoán $V=10$. Sau khi bước, robot vững hơn: $V=12$, và nhận thưởng $r=1$:
+\begin{equation*}
+  \delta_0=1+0{,}99\cdot12-10=+2{,}88 .
+\end{equation*}
+Kết quả tốt hơn critic tưởng. Ta so với dự đoán chứ không nhìn điểm thô, vì robot đang đứng vững thì làm gì cũng được điểm cao, không hẳn nhờ action đó hay.
+
+Hậu quả của một cú bước thường tới trễ, nên GAE cộng thêm các bước sau. Mỗi bước xa hơn được nhân thêm $\gamma\lambda\approx0{,}94$. Nếu hai bước kế có $\delta_1=0{,}5$, $\delta_2=-0{,}2$, và bỏ qua các bước xa hơn:
+\begin{equation*}
+  \hat A_0=2{,}88+0{,}94\cdot0{,}5+0{,}88\cdot(-0{,}2)\approx+3{,}17 .
+\end{equation*}
+
+\textbf{Bước 3: cập nhật có giới hạn.} $\hat A_0>0$ nên ta muốn kéo $\mu$ về phía $0{,}5$. Với phân bố Gaussian và $\sigma$ giữ nguyên:
+\begin{equation}
+  \rho=\exp\!\Big(\frac{(a-\mu_{\text{cũ}})^2-(a-\mu_{\text{mới}})^2}{2\sigma^2}\Big).
+\end{equation}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}cccl@{}}
+\toprule
+$\mu_{\text{mới}}$ & $\rho$ & \textbf{Điểm PPO tính} & \\ \midrule
+0 & 1,00 & 3,17 & chưa đổi gì\\
+0,1 & 1,20 & 3,80 & xác suất của $a$ tăng 20\%\\
+0,2 & 1,38 & 3,80 & bị chặn ở $\rho=1{,}2$, không được thêm điểm\\
+\bottomrule
+\end{tabular}
+\caption{Kéo $\mu$ quá 0,1 không còn lợi gì, nên mẫu này ngừng đẩy policy đi xa hơn.}
+\end{table}
+
+Phải chặn vì cú bước này chỉ là \emph{một} lần thử, có thể do may. Nếu tin ngay và đổi mạnh, robot có thể quên cách đi. Khi đó nó ngã liên tục, dữ liệu thu được toàn cảnh ngã, và rất khó học lại.
+
+\textbf{Với action xấu} ($\hat A<0$), PPO giảm xác suất và ngừng đẩy khi $\rho<0{,}8$. Nhưng nếu action xấu lỡ \emph{tăng} xác suất, phép $\min$ giữ lại giá trị không bị chặn, để mạng còn sửa lại được.
+
+\textbf{Đây chỉ là giới hạn mềm:} các mẫu khác vẫn có thể đẩy policy đi tiếp. Vì vậy Unitree còn theo dõi KL divergence để tự tăng giảm tốc độ học.
+
+\subsection{Pseudocode}
+
+\begin{Verbatim}[frame=single,fontsize=\small,rulecolor=\color{main!60}]
+for vong in range(50_000):
+    data = chay(4096 robot, 24 bước)       # 98 304 mẫu
+    A = gae(data.r, V(data.s))             # tốt hơn dự đoán bao nhiêu
+    R = A + V(data.s)                      # đích để dạy critic
+    for _ in range(5):                     # học lại 5 lượt
+        for b in chia(data, A, R, 4):      # mỗi lượt 4 phần
+            rho = exp(logp_moi(b) - logp_cu(b))
+            L_clip = mean(min(rho * b.A, clip(rho, 0.8, 1.2) * b.A))
+            loss = -L_clip + mean((V(b.s) - b.R)**2) - 0.01 * entropy
+            cap_nhat(loss)
+    # bỏ data cũ, thu data mới bằng policy vừa học
+\end{Verbatim}
+
+Nhờ có clip, PPO dùng lại được mỗi mẻ dữ liệu 5 lượt mà policy ít bị lệch quá xa. Sau đó phải bỏ mẻ cũ, vì nó mô tả kết quả của policy cũ.
+
+\begin{note}{Tự kiểm tra}
+Robot đang đi vững ($V=20$), làm một động tác, nhận $r=1$ rồi loạng choạng ($V=15$). $\delta$ bằng bao nhiêu? PPO sẽ tăng hay giảm xác suất động tác đó, nếu chỉ xét một bước này?
+
+\textbf{Đáp án:} $\delta=1+0{,}99\cdot15-20=-4{,}15$. Số âm nên PPO giảm xác suất, dù robot vẫn được thưởng ở bước đó.
+\end{note}
+
+%------------------------------------------------------------------
+\section{Walking policy (velocity tracking)}
+
+\subsection{Observation: robot nhìn thấy gì?}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}lccl@{}}
+\toprule
+\textbf{Observation} & \textbf{Số chiều} & \textbf{Tỉ lệ} & \textbf{Ý nghĩa}\\ \midrule
+Vận tốc góc của thân & 3 & 0,2 & đang xoay hoặc đổ nhanh cỡ nào\\
+Hướng trọng lực theo thân & 3 & 1 & đang nghiêng bao nhiêu\\
+Lệnh $(v_x,v_y,\omega_z)$ & 3 & 1 & người dùng muốn gì\\
+$\bm q-\bm q^{\text{default}}$ & 29 & 1 & tư thế các khớp\\
+$\dot{\bm q}$ & 29 & 0,05 & tốc độ các khớp\\
+Action trước & 29 & 1 & vừa ra lệnh gì\\ \midrule
+\textbf{Tổng một bước} & \textbf{96} & & $\times$ 5 bước gần nhất = \textbf{480}\\
+\bottomrule
+\end{tabular}
+\caption{Đầu vào của policy đi bộ. Mạng có các lớp 480--512--256--128--29, hàm kích hoạt ELU.}
+\end{table}
+
+Robot \emph{không đo được} vận tốc tịnh tiến của thân và lực dưới chân. Năm bước lịch sử (0,1 s) giúp mạng tự suy ra phần nào những thứ đó.
+
+\subsection{Reward function: nói cho robot biết ``đi đẹp'' là gì}
+
+Tổng thưởng là $r=\Delta t\sum_k w_k r_k$. Phần bám lệnh có dạng hàm mũ, tối đa bằng 1 khi đi đúng lệnh (các thành phần khác ở Bảng \ref{tab:reward}):
+\begin{equation}
+  r_{\text{vận tốc}}=\exp\!\Big(-\frac{\norm{\bm v_{xy}^{\text{lệnh}}-\bm v_{xy}}^2}{0{,}25}\Big).
+\end{equation}
+
+\begin{table}[htbp]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}lXr@{}}
+\toprule
+\textbf{Nhóm} & \textbf{Thành phần} & \textbf{Trọng số $w$}\\ \midrule
+Nhiệm vụ & Bám vận tốc ngang & $+1{,}0$\\
+ & Bám tốc độ quay & $+0{,}5$\\
+ & Còn đứng được & $+0{,}15$\\ \midrule
+Dáng đi & Hai chân luân phiên theo nhịp 0,8 s & $+0{,}5$\\
+ & Nhấc bàn chân tới độ cao đích 0,1 m & $+1{,}0$\\
+ & Trượt chân khi đang chạm sàn & $-0{,}2$\\ \midrule
+Thân người & Độ cao hông khác 0,78 m (bình phương) & $-10$\\
+ & Nghiêng người & $-5$\\
+ & Vận tốc lên xuống (bình phương) & $-2$\\
+ & Tốc độ lắc người (bình phương) & $-0{,}05$\\ \midrule
+Tư thế & Lệch khớp eo; lệch khớp hông roll và yaw & $-1$; $-1$\\
+ & Lệch khớp tay & $-0{,}1$\\ \midrule
+Êm và bền & Action thay đổi đột ngột & $-0{,}05$\\
+ & Chạm giới hạn góc khớp & $-5$\\
+ & Vận tốc khớp; gia tốc khớp (bình phương) & $-10^{-3}$; $-2{,}5\cdot10^{-7}$\\
+ & Năng lượng $\sum|\dot q_j||\tau_j|$ & $-2\cdot10^{-5}$\\
+ & Va chạm ngoài bàn chân & $-1$\\
+\bottomrule
+\end{tabularx}
+\caption{Reward function của policy đi bộ \cite{unitree}. Không so trực tiếp các trọng số với nhau được, vì mỗi thành phần có đơn vị khác nhau.}
+\label{tab:reward}
+\end{table}
+
+Lượt chạy kết thúc sớm khi hông thấp hơn 0,2 m hoặc nghiêng quá 0,8 rad. Ngã là mất hết phần thưởng về sau.
+
+\begin{note}{Reward chỉ là lời khuyến khích}
+Nhịp trong reward function là 0,8 s, nhưng ta đo được 0,59 s khi đi 0,5 m/s trong MuJoCo. Policy không nhận đồng hồ nhịp ở đầu vào
+và phải cân bằng gần 20 mục tiêu cùng lúc, nên không có gì bảo đảm nó theo đúng từng mục.
+\end{note}
+
+\subsection{Curriculum Learning: học từ dễ tới khó}
+
+Ban đầu lệnh vận tốc chỉ trong khoảng $\pm0{,}1$ m/s. Khi điểm bám lệnh vượt 80\% mức tối đa, khoảng này được nới thêm 0,1, tới $v_x\in[-0{,}5;\,1]$, $v_y\in[-0{,}3;\,0{,}3]$ m/s.
+Địa hình cũng khó dần.
+
+\subsection{Domain Randomization và Sim-to-Real}
+
+Mô phỏng không bao giờ giống hệt thực tế. Thay vì tìm một mô phỏng hoàn hảo, ta bắt policy sống được trong \emph{rất nhiều} mô phỏng khác nhau.
+Cách này gọi là Domain Randomization \cite{dr}:
+\begin{itemize}
+  \item ma sát từ 0,3 tới 1,0; khối lượng thân thay đổi từ $-1$ tới $+3$ kg;
+  \item cứ 5 giây bị xô một lần, vận tốc tới $\pm0{,}5$ m/s;
+  \item nhiễu cảm biến: vận tốc góc $\pm0{,}2$ rad/s, góc khớp $\pm0{,}01$ rad, vận tốc khớp $\pm1{,}5$ rad/s.
+\end{itemize}
+Workspace của bạn là một phép thử kiểu này: policy được học trong Isaac Lab, rồi chạy trong MuJoCo mà không học lại (gọi là \emph{sim-to-sim}).
+
+\subsection{Đo thử: policy nghe lệnh tới đâu?}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\linewidth]{response.pdf}
+  \caption{Đưa lệnh thẳng vào policy rồi đo tốc độ thật trong 6 giây. Vùng xám: giới hạn lệnh quay $\pm0{,}2$ rad/s trong cấu hình của hãng.}
+  \label{fig:response}
+\end{figure}
+
+\begin{itemize}
+  \item \textbf{Đi thẳng:} bám tốt từ 0,3 m/s trở lên. Dưới mức đó khi đi tới, robot đứng yên luôn.
+  \item \textbf{Rẽ khi đang đi:} chỉ đạt khoảng 63\% lệnh. Một lý do hợp lý là curriculum chỉ nới vận tốc thẳng và ngang, còn lệnh quay lúc học vẫn ở $\pm0{,}1$ rad/s.
+  Ta đang dùng policy ngoài vùng nó từng học.
+  \item \textbf{Xoay tại chỗ:} gần như không phản ứng, và không đối xứng trái phải.
+\end{itemize}
+
+Vì vậy \code{WalkPolicy.effective\_command()} nâng lệnh nhỏ lên 0,3 m/s, và dùng hai bộ lệnh dò sẵn để xoay tại chỗ.
+Đây là kỹ thuật thường gặp: không sửa được mạng thì \emph{sửa lệnh đưa vào mạng}.
+
+%------------------------------------------------------------------
+\section{Các kỹ năng khác}
+
+\subsection{Motion Imitation (nhảy)}
+
+Viết reward function cho ``nhảy Gangnam Style'' gần như không thể. Cách làm là lấy một reference motion, tức chuỗi động tác mẫu đã chuyển sang khung xương robot, rồi thưởng khi robot giống mẫu
+\cite{deepmimic,beyondmimic}. Mỗi phần thưởng có dạng
+\begin{equation}
+  r_x=\exp\!\big(-e_x/\sigma_x^2\big),
+\end{equation}
+với $e_x$ là sai số bình phương (trung bình trên 14 bộ phận cơ thể đối với bốn dòng cuối):
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{Đại lượng so với mẫu} & \textbf{Trọng số} & $\bm\sigma$\\ \midrule
+Vị trí thân trên & 0,5 & 0,3 m\\
+Hướng thân trên & 0,5 & 0,4 rad\\
+Vị trí các bộ phận & 1 & 0,3 m\\
+Hướng các bộ phận & 1 & 0,4 rad\\
+Vận tốc dài các bộ phận & 1 & 1,0 m/s\\
+Vận tốc góc các bộ phận & 1 & 3,14 rad/s\\
+\bottomrule
+\end{tabular}
+\caption{Reward của Motion Imitation. Ngoài ra còn các khoản phạt nhỏ cho action giật, mô-men lớn và chạm giới hạn khớp.}
+\end{table}
+
+Đầu vào có 154 số: góc và vận tốc khớp của mẫu (58), sai lệch hướng thân trên (6), vận tốc góc (3), $\bm q$ (29), $\dot{\bm q}$ (29), action trước (29).
+Không có lịch sử, vì reference motion đã cho biết robot đang ở đoạn nào.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.92\linewidth]{dance.pdf}
+  \caption{12 giây đầu của Dance 102. Sai lệch trung bình khoảng 0,07 rad (4°) ở cả hai khớp. Gối lệch nhiều hơn ở các đỉnh, vì chân còn phải lo giữ thăng bằng.}
+\end{figure}
+
+\subsection{Get-up policy (đứng dậy)}
+
+Policy đứng dậy do cộng đồng huấn luyện \cite{getup}, đầu vào 375 số ($75\times5$ bước), đầu ra 23 khớp. Nó không có lệnh vận tốc: mục tiêu duy nhất là đứng lên.
+Vì policy không hoàn hảo, code bọc thêm logic bên ngoài:
+\begin{enumerate}
+  \item hãm khớp, chờ robot nằm yên;
+  \item chạy policy; nếu robot nghiêng trái thì lật gương đầu vào và đầu ra;
+  \item bị kẹt thì đổi bên và thử lại.
+\end{enumerate}
+Khi thử với các cú xô ngẫu nhiên, 58/60 lần đứng dậy thành công.
+
+\subsection{Arm gesture và CoM compensation}
+
+Vẫy tay, bắt tay\dots{} là các quỹ đạo góc khớp định sẵn, chạy bằng PD. Vấn đề là policy chân chưa từng thấy tay giơ cao, và tay giơ ra làm CoM lệch đi $\Delta\bm c$.
+Cách giải quyết gồm hai mẹo:
+\begin{itemize}
+  \item báo cho policy rằng tay vẫn đang buông;
+  \item báo rằng thân đang nghiêng thêm một góc nhỏ $\Delta\theta=k\,\Delta c$, với $k=2{,}1$ rad/m. Policy sẽ ngả người ngược lại và kéo CoM về.
+\end{itemize}
+Ví dụ tay làm CoM lệch 2 cm thì góc báo thêm là 0,042 rad, khoảng 2,4°.
+
+\subsection{Finite State Machine (FSM)}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=14mm and 24mm]
+  \node[box] (damp) {Hãm khớp\\(Damp)};
+  \node[box,right=of damp] (up) {Đứng dậy\\(Get-up)};
+  \node[box,right=of up] (stand) {Đứng\\(Stand)};
+  \node[box,above right=4mm and 20mm of stand] (walk) {Đi\\(Walk)};
+  \node[box,below right=4mm and 20mm of stand] (dance) {Nhảy\\(Dance)};
+  \draw[arr] (damp)--node[above,lab]{đã nằm yên}(up);
+  \draw[arr] (up)--node[above,lab]{đứng vững\\0,5 s}(stand);
+  \draw[arr] (up.south) to[bend left=35] node[below,lab]{bị kẹt: đổi bên}(damp.south);
+  \draw[arr,<->] (stand)--(walk);
+  \draw[arr] (stand.east)--node[above right,lab,pos=.35]{phím 5, 6}(dance.north west);
+  \draw[arr] (dance.west) to[bend left=20] node[below left,lab]{hết bài}(stand.south);
+  \draw[arr,warm] (walk.north west) to[bend right=24] node[above,lab]{ngã (từ mọi chế độ đứng)}(damp.north);
+\end{tikzpicture}
+\caption{Các chế độ chính trong \code{robot.py}. Sau khi robot ngã, bấm phím chế độ để nó đứng dậy. Đứng và đi dùng chung một policy; đứng là đi với lệnh bằng 0.}
+\end{figure}
+
+%------------------------------------------------------------------
+\section{Đọc code và học tiếp}
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+\textbf{Nội dung} & \textbf{Ở đâu trong} \code{src/g1\_mujoco/g1\_mujoco/}\\ \midrule
+Ghép observation, chạy mạng, công thức \eqref{eq:act} & \code{policies.py}, hàm \code{Policy.act}\\
+Sửa lệnh vận tốc & \code{policies.py}, \code{WalkPolicy.effective\_command}\\
+PD, công thức \eqref{eq:pd} & \code{robot.py}, \code{G1.set\_gains} (MuJoCo tự tính)\\
+FSM, get-up & \code{robot.py}, \code{set\_mode} và \code{update\_getup}\\
+CoM compensation khi giơ tay & \code{robot.py}, \code{arm\_com\_shift} và \code{step}\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Thứ tự học gợi ý:
+\begin{enumerate}
+  \item Đọc \code{Policy.act} và \code{G1.step}, đối chiếu từng dòng với tài liệu này.
+  \item Chạy \code{python3 report/mpc\_lipm.py --push 0.1}, rồi đổi cú đẩy, số bước nhìn trước \code{N} và các trọng số \code{W\_POS}, \code{W\_VEL}, \code{W\_COP}.
+  \item Chạy \code{python3 report/wbc\_g1.py}, thử \code{--sway}, \code{--squat}, \code{--push}, \code{--pose}, rồi đọc hàm \code{WBC.solve}.
+  \item Tự mô phỏng LIPM \eqref{eq:lip} bằng khoảng 30 dòng Python, rồi giữ nó đứng bằng cách chọn $p=\xi+k(\xi-\xi^*)$ với $k>0$, trong đó $\xi^*$ là chỗ muốn đứng.
+  \item Tự viết PPO cho bài toán nhỏ như CartPole.
+  \item Huấn luyện lại policy đi bộ với \code{unitree\_rl\_lab}, nới lệnh quay để G1 rẽ tốt hơn. Bước này cần Isaac Lab; GPU có ít bộ nhớ thì phải giảm số robot song song.
+\end{enumerate}
+
+\textbf{Lưu ý an toàn:} gain, động tác tay và cách đứng dậy trong workspace này chỉ dùng cho mô phỏng, chưa phù hợp để chạy trên robot thật.
+
+\begin{thebibliography}{99}\small
+\bibitem{featherstone} R. Featherstone, \emph{Rigid Body Dynamics Algorithms}, Springer, 2008.
+\bibitem{zmp} M. Vukobratović, B. Borovac, ``Zero-moment point: thirty five years of its life'', \emph{Int. J. Humanoid Robotics}, 2004.
+\bibitem{lipm} S. Kajita và cộng sự, ``The 3D linear inverted pendulum mode: a simple modeling for a biped walking pattern generation'', \emph{IROS}, 2001.
+\bibitem{preview} S. Kajita và cộng sự, ``Biped walking pattern generation by using preview control of zero-moment point'', \emph{ICRA}, 2003.
+\bibitem{raibert} M. H. Raibert, \emph{Legged Robots That Balance}, MIT Press, 1986.
+\bibitem{wieber} P.-B. Wieber, ``Trajectory free linear model predictive control for stable walking in the presence of strong perturbations'', \emph{Humanoids}, 2006.
+\bibitem{capture} J. Pratt và cộng sự, ``Capture point: a step toward humanoid push recovery'', \emph{Humanoids}, 2006.
+\bibitem{mpc} J. Di Carlo và cộng sự, ``Dynamic locomotion in the MIT Cheetah 3 through convex model-predictive control'', \emph{IROS}, 2018.
+\bibitem{hqp} A. Escande, N. Mansard, P.-B. Wieber, ``Hierarchical quadratic programming: fast online humanoid-robot motion generation'', \emph{Int. J. Robotics Research}, 2014.
+\bibitem{gae} J. Schulman và cộng sự, ``High-dimensional continuous control using generalized advantage estimation'', \href{https://arxiv.org/abs/1506.02438}{arXiv:1506.02438}.
+\bibitem{ppo} J. Schulman và cộng sự, ``Proximal policy optimization algorithms'', \href{https://arxiv.org/abs/1707.06347}{arXiv:1707.06347}.
+\bibitem{dr} J. Tobin và cộng sự, ``Domain randomization for transferring deep neural networks from simulation to the real world'', \href{https://arxiv.org/abs/1703.06907}{arXiv:1703.06907}.
+\bibitem{deepmimic} X. B. Peng và cộng sự, ``DeepMimic: example-guided deep reinforcement learning of physics-based character skills'', \href{https://arxiv.org/abs/1804.02717}{arXiv:1804.02717}.
+\bibitem{rudin} N. Rudin và cộng sự, ``Learning to walk in minutes using massively parallel deep reinforcement learning'', \href{https://arxiv.org/abs/2109.11978}{arXiv:2109.11978}.
+\bibitem{beyondmimic} Q. Liao và cộng sự, ``BeyondMimic: from motion tracking to versatile humanoid control via guided diffusion'', \href{https://arxiv.org/abs/2508.08241}{arXiv:2508.08241}.
+\bibitem{unitree} Unitree Robotics, \emph{unitree\_rl\_lab}, \url{https://github.com/unitreerobotics/unitree_rl_lab}.
+\bibitem{getup} \emph{g1-getup-rl}, \url{https://github.com/ovc24/g1-getup-rl}.
+\end{thebibliography}
+\end{document}
